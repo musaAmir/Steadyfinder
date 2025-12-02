@@ -155,7 +155,8 @@ struct SidebarView: View {
             Spacer()
         }
         .padding(14)
-        .frame(width: 180, maxHeight: .infinity, alignment: .top)
+        .frame(width: 180)
+        .frame(maxHeight: .infinity, alignment: .top)
         .background(.ultraThinMaterial)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
