@@ -16,15 +16,15 @@ struct ContentView: View {
             )
             .ignoresSafeArea()
 
-            VStack(spacing: 16) {
+            VStack(spacing: 20) {
                 // Header
                 HeaderView()
                     .environmentObject(windowManager)
 
-                HStack(spacing: 12) {
+                HStack(spacing: 18) {
                     SidebarView(selectedTab: $selectedTab)
 
-                    VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 14) {
                         // Tab Picker
                         Picker("Section", selection: $selectedTab) {
                             Text("Size").tag(0)
@@ -34,20 +34,23 @@ struct ContentView: View {
                         .pickerStyle(.segmented)
 
                         // Tab Content
-                        Group {
-                            switch selectedTab {
-                            case 0:
-                                SizeTabView()
-                                    .environmentObject(windowManager)
-                            case 1:
-                                PositionTabView()
-                                    .environmentObject(windowManager)
-                            default:
-                                OptionsTabView()
-                                    .environmentObject(windowManager)
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 14) {
+                                switch selectedTab {
+                                case 0:
+                                    SizeTabView()
+                                        .environmentObject(windowManager)
+                                case 1:
+                                    PositionTabView()
+                                        .environmentObject(windowManager)
+                                default:
+                                    OptionsTabView()
+                                        .environmentObject(windowManager)
+                                }
                             }
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        .scrollIndicators(.hidden)
                     }
                     .padding(16)
                     .background(.regularMaterial)
@@ -62,8 +65,8 @@ struct ContentView: View {
                 FooterView()
                     .environmentObject(windowManager)
             }
-            .padding(20)
-            .frame(width: 640, height: 500)
+            .padding(24)
+            .frame(width: 760, height: 620)
         }
     }
 }
@@ -155,7 +158,7 @@ struct SidebarView: View {
             Spacer()
         }
         .padding(14)
-        .frame(width: 180)
+        .frame(width: 210)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(.ultraThinMaterial)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -323,7 +326,7 @@ struct SizeTabView: View {
 
             Spacer()
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 12)
     }
 }
 
@@ -422,7 +425,7 @@ struct PositionTabView: View {
 
             Spacer()
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 12)
     }
 }
 
@@ -577,7 +580,7 @@ struct OptionsTabView: View {
                 .foregroundStyle(.red)
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 12)
         .alert("Quit SteadyFinder?", isPresented: $showingQuitConfirm) {
             Button("Cancel", role: .cancel) { }
             Button("Quit", role: .destructive) {
