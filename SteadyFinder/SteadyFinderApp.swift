@@ -10,9 +10,10 @@ struct SteadyFinderApp: App {
             ContentView()
                 .environmentObject(windowManager)
         }
-        .windowStyle(.hiddenTitleBar)
+        .windowStyle(.titleBar)
         .windowResizability(.contentSize)
         .defaultPosition(.center)
+        .defaultSize(width: 760, height: 620)
         .commands {
             CommandGroup(replacing: .appInfo) { }
             CommandGroup(replacing: .newItem) { }

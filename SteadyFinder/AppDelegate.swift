@@ -12,9 +12,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Start monitoring Finder windows
         FinderWindowManager.shared.startMonitoring()
 
-        // Hide dock icon (we're a background app)
-        NSApp.setActivationPolicy(.accessory)
-
         // Setup menu bar icon if enabled
         updateMenuBarIcon()
 
@@ -28,7 +25,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Show settings window on first launch
-        showSettingsWindow()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            self?.showSettingsWindow()
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -152,9 +151,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Settings Window
 
     private func showSettingsWindow() {
-        if let window = NSApp.windows.first(where: { $0.identifier?.rawValue == "main" }) {
+        NSApp.activate(ignoringOtherApps: true)
+
+        if let window = NSApp.windows.first(where: { $0.canBecomeKey }) {
             window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
         }
     }
 

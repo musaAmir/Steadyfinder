@@ -4,3 +4,4 @@ xcuserdata/
 *.xcuserstate
 *.xcscmblueprint
 *.xccheckout
+.claude/
