@@ -21,6 +21,10 @@ struct ContentView: View {
                 HeaderView()
                     .environmentObject(windowManager)
 
+                if !windowManager.hasAccessibilityAccess {
+                    AccessibilityBanner()
+                }
+
                 HStack(spacing: 18) {
                     SidebarView(selectedTab: $selectedTab)
 
@@ -76,6 +80,16 @@ struct ContentView: View {
 struct HeaderView: View {
     @EnvironmentObject var windowManager: FinderWindowManager
 
+    private var statusText: String {
+        guard windowManager.hasAccessibilityAccess else { return "Needs Accessibility access" }
+        return windowManager.isEnabled ? "Active" : "Paused"
+    }
+
+    private var statusColor: Color {
+        guard windowManager.hasAccessibilityAccess else { return .orange }
+        return windowManager.isEnabled ? .green : .secondary.opacity(0.3)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
@@ -89,10 +103,10 @@ struct HeaderView: View {
 
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(windowManager.isEnabled ? .green : .secondary.opacity(0.3))
+                            .fill(statusColor)
                             .frame(width: 7, height: 7)
 
-                        Text(windowManager.isEnabled ? "Active" : "Paused")
+                        Text(statusText)
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                     }
@@ -116,6 +130,29 @@ struct HeaderView: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .stroke(Color.white.opacity(0.08), lineWidth: 1)
         )
+    }
+}
+
+// MARK: - Accessibility Banner
+
+struct AccessibilityBanner: View {
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+
+            Text("SteadyFinder can't move Finder windows until you allow it under Accessibility.")
+                .font(.system(size: 12))
+
+            Spacer()
+
+            Button("Open System Settings") {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        }
+        .cardStyle()
     }
 }
 
@@ -230,12 +267,59 @@ struct SidebarTabButton: View {
     }
 }
 
+// MARK: - Number Field
+
+/// A text field for a number. The number is used when typing stops, so windows don't jump
+/// around for every digit, and a number the setting can't hold is never used.
+struct NumberField: View {
+    let placeholder: String
+    @Binding var value: CGFloat
+    let range: ClosedRange<CGFloat>
+
+    @State private var text = ""
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            TextField(placeholder, text: $text)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 70)
+                .focused($isFocused)
+                .onAppear(perform: showValue)
+                .onChange(of: value) { showValue() }
+                .onChange(of: isFocused) { if !isFocused { finish() } }
+                .onSubmit(finish)
+                .task(id: text) {
+                    guard (try? await Task.sleep(for: .milliseconds(600))) != nil else { return }
+                    useText()
+                }
+
+            Text("px")
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
+        }
+    }
+
+    private func showValue() {
+        text = String(Int(value))
+    }
+
+    private func useText() {
+        if let number = SettingNumber.parse(text, in: range), number != value.rounded(.towardZero) {
+            value = number
+        }
+    }
+
+    private func finish() {
+        useText()
+        showValue()
+    }
+}
+
 // MARK: - Size Tab
 
 struct SizeTabView: View {
     @EnvironmentObject var windowManager: FinderWindowManager
-    @State private var widthText: String = ""
-    @State private var heightText: String = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -251,24 +335,7 @@ struct SizeTabView: View {
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
 
-                        HStack(spacing: 6) {
-                            TextField("900", text: $widthText)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 70)
-                                .onAppear { widthText = String(Int(windowManager.windowWidth)) }
-                                .onChange(of: widthText) { _, newValue in
-                                    if let value = Double(newValue) {
-                                        windowManager.windowWidth = CGFloat(value)
-                                    }
-                                }
-                                .onChange(of: windowManager.windowWidth) { _, newValue in
-                                    widthText = String(Int(newValue))
-                                }
-
-                            Text("px")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.tertiary)
-                        }
+                        NumberField(placeholder: "900", value: $windowManager.windowWidth, range: SettingNumber.size)
                     }
 
                     VStack(alignment: .leading, spacing: 6) {
@@ -276,24 +343,7 @@ struct SizeTabView: View {
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
 
-                        HStack(spacing: 6) {
-                            TextField("600", text: $heightText)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 70)
-                                .onAppear { heightText = String(Int(windowManager.windowHeight)) }
-                                .onChange(of: heightText) { _, newValue in
-                                    if let value = Double(newValue) {
-                                        windowManager.windowHeight = CGFloat(value)
-                                    }
-                                }
-                                .onChange(of: windowManager.windowHeight) { _, newValue in
-                                    heightText = String(Int(newValue))
-                                }
-
-                            Text("px")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.tertiary)
-                        }
+                        NumberField(placeholder: "600", value: $windowManager.windowHeight, range: SettingNumber.size)
                     }
 
                     Spacer()
@@ -319,7 +369,7 @@ struct SizeTabView: View {
             Button {
                 windowManager.captureCurrentWindowSettings()
             } label: {
-                Label("Use Current Finder Window Size", systemImage: "camera.viewfinder")
+                Label("Use Current Finder Window Size and Position", systemImage: "camera.viewfinder")
                     .font(.system(size: 12))
             }
             .buttonStyle(.bordered)
@@ -334,8 +384,6 @@ struct SizeTabView: View {
 
 struct PositionTabView: View {
     @EnvironmentObject var windowManager: FinderWindowManager
-    @State private var xText: String = ""
-    @State private var yText: String = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -352,6 +400,10 @@ struct PositionTabView: View {
                 }
                 .pickerStyle(.menu)
                 .labelsHidden()
+
+                Toggle("Cascade windows so they don't cover each other", isOn: $windowManager.cascadeWindows)
+                    .font(.system(size: 13))
+                    .disabled(windowManager.windowPosition == .dontChange)
             }
             .cardStyle()
 
@@ -368,24 +420,7 @@ struct PositionTabView: View {
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
 
-                            HStack(spacing: 6) {
-                                TextField("100", text: $xText)
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(width: 70)
-                                    .onAppear { xText = String(Int(windowManager.customX)) }
-                                    .onChange(of: xText) { _, newValue in
-                                        if let value = Double(newValue) {
-                                            windowManager.customX = CGFloat(value)
-                                        }
-                                    }
-                                    .onChange(of: windowManager.customX) { _, newValue in
-                                        xText = String(Int(newValue))
-                                    }
-
-                                Text("px")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.tertiary)
-                            }
+                            NumberField(placeholder: "100", value: $windowManager.customX, range: SettingNumber.coordinate)
                         }
 
                         VStack(alignment: .leading, spacing: 6) {
@@ -393,24 +428,7 @@ struct PositionTabView: View {
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
 
-                            HStack(spacing: 6) {
-                                TextField("100", text: $yText)
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(width: 70)
-                                    .onAppear { yText = String(Int(windowManager.customY)) }
-                                    .onChange(of: yText) { _, newValue in
-                                        if let value = Double(newValue) {
-                                            windowManager.customY = CGFloat(value)
-                                        }
-                                    }
-                                    .onChange(of: windowManager.customY) { _, newValue in
-                                        yText = String(Int(newValue))
-                                    }
-
-                                Text("px")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.tertiary)
-                            }
+                            NumberField(placeholder: "100", value: $windowManager.customY, range: SettingNumber.coordinate)
                         }
 
                         Spacer()
@@ -607,6 +625,13 @@ struct FooterView: View {
             .buttonStyle(.borderedProminent)
             .disabled(!windowManager.isEnabled)
 
+            if let notice = windowManager.notice {
+                Text(notice)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
             Spacer()
 
             Text("v1.0")
@@ -660,8 +685,10 @@ struct PresetButton: View {
 
     var body: some View {
         Button {
-            manager.windowWidth = width
-            manager.windowHeight = height
+            manager.changeSettings {
+                manager.windowWidth = width
+                manager.windowHeight = height
+            }
         } label: {
             VStack(spacing: 2) {
                 Text(title)

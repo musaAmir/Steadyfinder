@@ -1,9 +1,11 @@
 import Cocoa
+import Combine
 import SwiftUI
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem?
     private var menuBarObserver: NSObjectProtocol?
+    private var menuObserver: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Request accessibility permissions if needed
@@ -24,10 +26,31 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self?.updateMenuBarIcon()
         }
 
-        // Show settings window on first launch
+        // Keep the menu in step with changes made in the settings window
+        menuObserver = FinderWindowManager.shared.$isEnabled
+            .combineLatest(FinderWindowManager.shared.$hasAccessibilityAccess)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.updateMenu() }
+
+        // Stay out of the way at login, unless there is something left to set up
+        let staysHidden = wasLaunchedAtLogin && FinderWindowManager.shared.hasAccessibilityAccess
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            self?.showSettingsWindow()
+            if staysHidden {
+                self?.settingsWindow?.orderOut(nil)
+            } else {
+                self?.showSettingsWindow()
+            }
         }
+    }
+
+    /// Without this, closing the settings window quits the app, and Finder windows are no
+    /// longer managed.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        FinderWindowManager.shared.refreshLaunchAtLogin()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -62,12 +85,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             button.image?.size = NSSize(width: 16, height: 16)
         }
 
+        updateMenu()
+    }
+
+    private func updateMenu() {
+        guard statusItem != nil else { return }
+
         let menu = NSMenu()
 
         // Status
-        let statusItem = NSMenuItem(title: FinderWindowManager.shared.isEnabled ? "● Active" : "○ Paused", action: nil, keyEquivalent: "")
-        statusItem.isEnabled = false
-        menu.addItem(statusItem)
+        let status: String
+        if !FinderWindowManager.shared.hasAccessibilityAccess {
+            status = "Needs Accessibility Access"
+        } else {
+            status = FinderWindowManager.shared.isEnabled ? "● Active" : "○ Paused"
+        }
+        let stateItem = NSMenuItem(title: status, action: nil, keyEquivalent: "")
+        stateItem.isEnabled = false
+        menu.addItem(stateItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -125,7 +160,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleEnabled() {
         FinderWindowManager.shared.isEnabled.toggle()
-        updateMenuBarIcon()
     }
 
     @objc private func applyNow() {
@@ -150,22 +184,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Settings Window
 
+    private var settingsWindow: NSWindow? {
+        NSApp.windows.first(where: { $0.canBecomeKey })
+    }
+
     private func showSettingsWindow() {
         NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.makeKeyAndOrderFront(nil)
+    }
 
-        if let window = NSApp.windows.first(where: { $0.canBecomeKey }) {
-            window.makeKeyAndOrderFront(nil)
-        }
+    /// macOS marks the event that opens an app as a login item.
+    private var wasLaunchedAtLogin: Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent,
+              event.eventID == AEEventID(kAEOpenApplication) else { return false }
+        return event.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
     }
 
     // MARK: - Permissions
 
     private func requestAccessibilityPermissions() {
-        let options: NSDictionary = [kAXTrustedCheckOptionPrompt.takeRetainedValue() as String: true]
-        let accessEnabled = AXIsProcessTrustedWithOptions(options)
-
-        if !accessEnabled {
-            print("Accessibility permissions required for SteadyFinder to work.")
-        }
+        let options: NSDictionary = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+        AXIsProcessTrustedWithOptions(options)
     }
 }
