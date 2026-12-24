@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # A push to a pull request from this repository would otherwise run everything twice.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit tests
+        run: xcodebuild test -project SteadyFinder.xcodeproj -scheme SteadyFinder -destination 'platform=macOS' -derivedDataPath build CODE_SIGN_IDENTITY=-
+      - name: Release build
+        run: xcodebuild build -project SteadyFinder.xcodeproj -scheme SteadyFinder -configuration Release -derivedDataPath build CODE_SIGN_IDENTITY=- -quiet
+      - name: Check with the real Finder
+        run: scripts/check-with-finder.sh build/Build/Products/Release/SteadyFinder.app

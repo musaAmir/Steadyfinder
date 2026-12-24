@@ -3,28 +3,6 @@ import Combine
 import Carbon.HIToolbox
 import ServiceManagement
 
-enum WindowPosition: Int, CaseIterable {
-    case dontChange = 0
-    case center = 1
-    case topLeft = 2
-    case topRight = 3
-    case bottomLeft = 4
-    case bottomRight = 5
-    case custom = 6
-
-    var displayName: String {
-        switch self {
-        case .dontChange: return "Don't Change"
-        case .center: return "Center"
-        case .topLeft: return "Top Left"
-        case .topRight: return "Top Right"
-        case .bottomLeft: return "Bottom Left"
-        case .bottomRight: return "Bottom Right"
-        case .custom: return "Custom"
-        }
-    }
-}
-
 class FinderWindowManager: ObservableObject {
     static let shared = FinderWindowManager()
 
@@ -33,23 +11,21 @@ class FinderWindowManager: ObservableObject {
     @Published var isEnabled: Bool {
         didSet {
             UserDefaults.standard.set(isEnabled, forKey: "isEnabled")
-            if isEnabled {
-                applyToAllFinderWindows()
-            }
+            settingsChanged()
         }
     }
 
     @Published var windowWidth: CGFloat {
         didSet {
             UserDefaults.standard.set(windowWidth, forKey: "windowWidth")
-            if isEnabled { applyToAllFinderWindows() }
+            if windowWidth != oldValue { settingsChanged() }
         }
     }
 
     @Published var windowHeight: CGFloat {
         didSet {
             UserDefaults.standard.set(windowHeight, forKey: "windowHeight")
-            if isEnabled { applyToAllFinderWindows() }
+            if windowHeight != oldValue { settingsChanged() }
         }
     }
 
@@ -62,27 +38,35 @@ class FinderWindowManager: ObservableObject {
     @Published var windowPosition: WindowPosition {
         didSet {
             UserDefaults.standard.set(windowPosition.rawValue, forKey: "windowPosition")
-            if isEnabled { applyToAllFinderWindows() }
+            if windowPosition != oldValue { settingsChanged() }
+        }
+    }
+
+    /// Moves windows that would land exactly on top of another one a step to the side.
+    @Published var cascadeWindows: Bool {
+        didSet {
+            UserDefaults.standard.set(cascadeWindows, forKey: "cascadeWindows")
+            if cascadeWindows != oldValue { settingsChanged() }
         }
     }
 
     @Published var customX: CGFloat {
         didSet {
             UserDefaults.standard.set(customX, forKey: "customX")
-            if isEnabled && windowPosition == .custom { applyToAllFinderWindows() }
+            if customX != oldValue && windowPosition == .custom { settingsChanged() }
         }
     }
 
     @Published var customY: CGFloat {
         didSet {
             UserDefaults.standard.set(customY, forKey: "customY")
-            if isEnabled && windowPosition == .custom { applyToAllFinderWindows() }
+            if customY != oldValue && windowPosition == .custom { settingsChanged() }
         }
     }
 
     @Published var launchAtLogin: Bool {
         didSet {
-            UserDefaults.standard.set(launchAtLogin, forKey: "launchAtLogin")
+            guard launchAtLogin != oldValue, !isReadingLoginItem else { return }
             updateLaunchAtLogin()
         }
     }
@@ -111,33 +95,71 @@ class FinderWindowManager: ObservableObject {
         }
     }
 
+    /// False until the user allows SteadyFinder under Accessibility. Nothing works before that.
+    @Published private(set) var hasAccessibilityAccess = AXIsProcessTrusted()
+
+    /// A short message for the settings window when an action couldn't be done.
+    @Published private(set) var notice: String?
+
     // MARK: - Private Properties
 
     private var observer: AXObserver?
+    private var finderProcess: NSRunningApplication?
     private var finderApp: AXUIElement?
+    private var isReadingLoginItem = false
+    private var isChangingSeveralSettings = false
+    private var hasPendingChanges = false
     private var isMonitoring = false
-    private var knownWindowIDs: Set<Int> = []
+    private var knownWindowIDs: Set<CGWindowID> = []
     private var pollTimer: Timer?
     private var eventHotKeyRef: EventHotKeyRef?
+    private var hotKeyHandler: EventHandlerRef?
 
     // MARK: - Initialization
 
     private init() {
-        self.isEnabled = UserDefaults.standard.object(forKey: "isEnabled") as? Bool ?? true
-        self.windowWidth = UserDefaults.standard.object(forKey: "windowWidth") as? CGFloat ?? 900
-        self.windowHeight = UserDefaults.standard.object(forKey: "windowHeight") as? CGFloat ?? 600
-        self.applyOnNewWindows = UserDefaults.standard.object(forKey: "applyOnNewWindows") as? Bool ?? true
-        self.windowPosition = WindowPosition(rawValue: UserDefaults.standard.integer(forKey: "windowPosition")) ?? .center
-        self.customX = UserDefaults.standard.object(forKey: "customX") as? CGFloat ?? 100
-        self.customY = UserDefaults.standard.object(forKey: "customY") as? CGFloat ?? 100
-        self.launchAtLogin = UserDefaults.standard.object(forKey: "launchAtLogin") as? Bool ?? false
+        let defaults = UserDefaults.standard
+        let hasRunBefore = Bundle.main.bundleIdentifier.flatMap(defaults.persistentDomain(forName:))?.isEmpty == false
+        let position = WindowPosition.initial(
+            stored: defaults.object(forKey: "windowPosition") as? Int,
+            hasRunBefore: hasRunBefore
+        )
+
+        self.isEnabled = defaults.object(forKey: "isEnabled") as? Bool ?? true
+        self.windowWidth = SettingNumber.stored(defaults.object(forKey: "windowWidth") as? CGFloat, in: SettingNumber.size, fallback: 900)
+        self.windowHeight = SettingNumber.stored(defaults.object(forKey: "windowHeight") as? CGFloat, in: SettingNumber.size, fallback: 600)
+        self.applyOnNewWindows = defaults.object(forKey: "applyOnNewWindows") as? Bool ?? true
+        self.windowPosition = position
+        self.cascadeWindows = defaults.object(forKey: "cascadeWindows") as? Bool ?? false
+        self.customX = SettingNumber.stored(defaults.object(forKey: "customX") as? CGFloat, in: SettingNumber.coordinate, fallback: 100)
+        self.customY = SettingNumber.stored(defaults.object(forKey: "customY") as? CGFloat, in: SettingNumber.coordinate, fallback: 100)
+        self.launchAtLogin = SMAppService.mainApp.status == .enabled
         self.showMenuBarIcon = UserDefaults.standard.object(forKey: "showMenuBarIcon") as? Bool ?? false
         self.globalShortcutEnabled = UserDefaults.standard.object(forKey: "globalShortcutEnabled") as? Bool ?? false
         self.relaunchFinderOnApply = UserDefaults.standard.object(forKey: "relaunchFinderOnApply") as? Bool ?? false
 
+        // Saved now, because from the next launch on the app has run before.
+        defaults.set(position.rawValue, forKey: "windowPosition")
+
         if globalShortcutEnabled {
             registerGlobalShortcut()
         }
+    }
+
+    // MARK: - Changing Settings
+
+    /// Changes several settings and moves the windows once, when all of them are in place.
+    func changeSettings(_ changes: () -> Void) {
+        isChangingSeveralSettings = true
+        changes()
+        isChangingSeveralSettings = false
+        if hasPendingChanges { settingsChanged() }
+    }
+
+    private func settingsChanged() {
+        hasPendingChanges = isChangingSeveralSettings
+        guard !isChangingSeveralSettings, isEnabled else { return }
+        applyToAllFinderWindows()
     }
 
     // MARK: - Monitoring
@@ -146,193 +168,289 @@ class FinderWindowManager: ObservableObject {
         guard !isMonitoring else { return }
         isMonitoring = true
 
-        guard let finder = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.finder" }) else {
-            print("Finder not running")
-            return
+        attachToFinder()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            self?.poll()
         }
-
-        finderApp = AXUIElementCreateApplication(finder.processIdentifier)
-        setupObserver(for: finder.processIdentifier)
-
-        if isEnabled {
-            applyToAllFinderWindows()
-        }
-
-        startPolling()
-
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self,
-            selector: #selector(finderLaunched),
-            name: NSWorkspace.didLaunchApplicationNotification,
-            object: nil
-        )
     }
 
     func stopMonitoring() {
         isMonitoring = false
         pollTimer?.invalidate()
         pollTimer = nil
+        detachFromFinder()
+    }
+
+    /// Runs twice a second. It also catches what no notification tells: that access was
+    /// given or taken away, and that Finder was relaunched or started after SteadyFinder.
+    private func poll() {
+        if finderProcess?.isTerminated ?? true {
+            attachToFinder()
+        } else if hasAccessibilityAccess {
+            if observer == nil { setupObserver() }
+            checkForNewWindows()
+        } else if AXIsProcessTrusted() {
+            attachToFinder()
+        }
+    }
+
+    private func attachToFinder() {
+        detachFromFinder()
+
+        guard let finder = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first(where: { !$0.isTerminated }) else { return }
+        finderProcess = finder
+        finderApp = AXUIElementCreateApplication(finder.processIdentifier)
+
+        setAccessibilityAccess(AXIsProcessTrusted())
+        guard hasAccessibilityAccess else { return }
+
+        setupObserver()
+        if isEnabled {
+            applyToAllFinderWindows()
+        }
+    }
+
+    private func detachFromFinder() {
+        if let observer {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        }
         observer = nil
-        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        finderApp = nil
+        finderProcess = nil
+        knownWindowIDs.removeAll()
     }
 
-    private func setupObserver(for pid: pid_t) {
-        var observer: AXObserver?
-        let result = AXObserverCreate(pid, { (observer, element, notification, refcon) in
-            let manager = Unmanaged<FinderWindowManager>.fromOpaque(refcon!).takeUnretainedValue()
-            manager.handleNotification(notification as String, element: element)
-        }, &observer)
-
-        guard result == .success, let obs = observer else { return }
-        self.observer = obs
-
-        let refcon = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-
-        if let finderApp = finderApp {
-            AXObserverAddNotification(obs, finderApp, kAXWindowCreatedNotification as CFString, refcon)
-            AXObserverAddNotification(obs, finderApp, kAXFocusedWindowChangedNotification as CFString, refcon)
-        }
-
-        CFRunLoopAddSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(obs), .defaultMode)
+    private func setAccessibilityAccess(_ hasAccess: Bool) {
+        // Published values redraw the settings window, so only real changes are sent.
+        if hasAccessibilityAccess != hasAccess { hasAccessibilityAccess = hasAccess }
     }
 
-    private func handleNotification(_ notification: String, element: AXUIElement) {
-        guard isEnabled else { return }
+    private func setupObserver() {
+        guard let finderApp, let pid = finderProcess?.processIdentifier else { return }
 
-        if notification == kAXWindowCreatedNotification as String {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-                self?.applySettingsToWindow(element)
+        var newObserver: AXObserver?
+        let result = AXObserverCreate(pid, { _, _, _, refcon in
+            guard let refcon else { return }
+            let manager = Unmanaged<FinderWindowManager>.fromOpaque(refcon).takeUnretainedValue()
+            // Finder needs a moment to finish the window before it can be moved.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                manager.checkForNewWindows()
             }
-        }
-    }
+        }, &newObserver)
 
-    private func startPolling() {
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            guard let self = self, self.isEnabled, self.applyOnNewWindows else { return }
-            self.checkForNewWindows()
-        }
+        // Finder can refuse this while it is starting. Then poll() tries again.
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        guard result == .success, let newObserver,
+              AXObserverAddNotification(newObserver, finderApp, kAXWindowCreatedNotification as CFString, refcon) == .success
+        else { return }
+        observer = newObserver
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(newObserver), .defaultMode)
     }
 
     private func checkForNewWindows() {
-        guard let finderApp = finderApp else { return }
+        for window in finderWindows() {
+            guard let windowID = windowID(of: window), !knownWindowIDs.contains(windowID) else { continue }
 
-        var windowsRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(finderApp, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-              let windows = windowsRef as? [AXUIElement] else { return }
+            // A window that can't be read yet is looked at again next time.
+            let traits = traits(of: window)
+            guard traits.role != nil else { continue }
+            knownWindowIDs.insert(windowID)
 
-        for window in windows {
-            let windowID = getWindowID(window)
-            if !knownWindowIDs.contains(windowID) {
-                knownWindowIDs.insert(windowID)
-                applySettingsToWindow(window)
-            }
+            guard isEnabled, applyOnNewWindows, traits.isFileWindow, !traits.isTabInExistingWindow else { continue }
+            applySettings(to: window, occupied: originsOfFileWindows(except: windowID))
         }
     }
 
-    private func getWindowID(_ window: AXUIElement) -> Int {
+    // MARK: - Reading Finder's Windows
+
+    private func finderWindows() -> [AXUIElement] {
+        guard let finderApp else { return [] }
+        var value: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(finderApp, kAXWindowsAttribute as CFString, &value)
+        if result == .apiDisabled { setAccessibilityAccess(AXIsProcessTrusted()) }
+        return result == .success ? value as? [AXUIElement] ?? [] : []
+    }
+
+    private func attribute(_ name: String, of element: AXUIElement) -> CFTypeRef? {
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
+    }
+
+    private func traits(of window: AXUIElement) -> FinderWindowTraits {
+        var traits = FinderWindowTraits()
+        traits.role = attribute(kAXRoleAttribute, of: window) as? String
+        traits.identifier = attribute(kAXIdentifierAttribute, of: window) as? String
+        traits.hasFullScreenButton = attribute(kAXFullScreenButtonAttribute, of: window) != nil
+
+        let children = attribute(kAXChildrenAttribute, of: window) as? [AXUIElement] ?? []
+        if let tabBar = children.first(where: { attribute(kAXRoleAttribute, of: $0) as? String == kAXTabGroupRole }) {
+            let tabs = attribute(kAXChildrenAttribute, of: tabBar) as? [AXUIElement] ?? []
+            traits.tabCount = tabs.filter { attribute(kAXRoleAttribute, of: $0) as? String == kAXRadioButtonRole }.count
+        }
+        return traits
+    }
+
+    private func windowID(of window: AXUIElement) -> CGWindowID? {
         var windowID: CGWindowID = 0
-        _AXUIElementGetWindow(window, &windowID)
-        return Int(windowID)
+        guard _AXUIElementGetWindow(window, &windowID) == .success, windowID != 0 else { return nil }
+        return windowID
+    }
+
+    private func size(of window: AXUIElement) -> CGSize? {
+        guard let value = attribute(kAXSizeAttribute, of: window), CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+        var size = CGSize.zero
+        return AXValueGetValue(value as! AXValue, .cgSize, &size) ? size : nil
+    }
+
+    private func origin(of window: AXUIElement) -> CGPoint? {
+        guard let value = attribute(kAXPositionAttribute, of: window), CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+        var origin = CGPoint.zero
+        return AXValueGetValue(value as! AXValue, .cgPoint, &origin) ? origin : nil
+    }
+
+    private func isMinimized(_ window: AXUIElement) -> Bool {
+        attribute(kAXMinimizedAttribute, of: window) as? Bool ?? false
+    }
+
+    private func isFullScreen(_ window: AXUIElement) -> Bool {
+        attribute("AXFullScreen", of: window) as? Bool ?? false
+    }
+
+    private func originsOfFileWindows(except windowID: CGWindowID) -> [CGPoint] {
+        guard cascadeWindows else { return [] }
+        return finderWindows()
+            .filter { self.windowID(of: $0) != windowID && traits(of: $0).isFileWindow && !isMinimized($0) }
+            .compactMap(origin(of:))
     }
 
     // MARK: - Apply Settings
 
     func applyToAllFinderWindows() {
-        guard let finderApp = finderApp else { return }
-
-        var windowsRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(finderApp, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-              let windows = windowsRef as? [AXUIElement] else { return }
-
+        // Windows on other desktops aren't in this list. Forgetting the known ones means
+        // they get the settings when they come into view.
         knownWindowIDs.removeAll()
-        for window in windows {
-            knownWindowIDs.insert(getWindowID(window))
-            applySettingsToWindow(window)
+
+        // Finder lists the frontmost window first. Starting from the back leaves every
+        // title bar visible when the windows are cascaded.
+        var occupied: [CGPoint] = []
+        for window in finderWindows().reversed() {
+            let traits = traits(of: window)
+            guard traits.role != nil, let windowID = windowID(of: window) else { continue }
+            knownWindowIDs.insert(windowID)
+            guard traits.isFileWindow else { continue }
+            applySettings(to: window, occupied: occupied)
+            if !isMinimized(window), let origin = origin(of: window) { occupied.append(origin) }
         }
     }
 
-    private func applySettingsToWindow(_ window: AXUIElement) {
-        // Skip special windows
-        var titleRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleRef) == .success,
-           let title = titleRef as? String {
-            if title.isEmpty { return }
-        }
+    private func applySettings(to window: AXUIElement, occupied: [CGPoint]) {
+        guard !isFullScreen(window) else { return }
 
-        var roleRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(window, kAXRoleAttribute as CFString, &roleRef) == .success,
-           let role = roleRef as? String, role != kAXWindowRole as String {
-            return
-        }
+        // Read before anything moves, so that a window stays on the display it is on.
+        let displays = usableDisplayAreas()
+        let before = CGRect(origin: origin(of: window) ?? .zero, size: size(of: window) ?? .zero)
+        guard let display = WindowLayout.display(for: before, in: displays) else { return }
 
-        // Set size
-        var size = CGSize(width: windowWidth, height: windowHeight)
-        if let sizeValue = AXValueCreate(.cgSize, &size) {
-            AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
-        }
+        let wanted = CGSize(width: windowWidth, height: windowHeight)
+        setSize(wanted, of: window)
+        place(window, wantedSize: wanted, display: display, displays: displays, occupied: occupied)
 
-        // Set position
-        if windowPosition != .dontChange {
-            let position = calculatePosition()
-            var point = CGPoint(x: position.x, y: position.y)
-            if let positionValue = AXValueCreate(.cgPoint, &point) {
-                AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, positionValue)
+        // A window near the edge of a display may not get its full size until it has moved.
+        if windowPosition != .dontChange, let actual = size(of: window), actual != wanted {
+            setSize(wanted, of: window)
+            if size(of: window) != actual {
+                place(window, wantedSize: wanted, display: display, displays: displays, occupied: occupied)
             }
         }
     }
 
-    private func calculatePosition() -> CGPoint {
-        guard let screen = NSScreen.main else { return CGPoint(x: 100, y: 100) }
-        let screenFrame = screen.visibleFrame
-        let menuBarHeight = NSScreen.main!.frame.height - screenFrame.height - screenFrame.origin.y
+    private func place(_ window: AXUIElement, wantedSize: CGSize, display: CGRect, displays: [CGRect], occupied: [CGPoint]) {
+        // Finder has a smallest size of its own, so the real size decides the position.
+        let actualSize = size(of: window) ?? wantedSize
+        guard var origin = WindowLayout.origin(
+            for: windowPosition,
+            custom: CGPoint(x: customX, y: customY),
+            windowSize: actualSize,
+            display: display,
+            allDisplays: displays
+        ) else { return }
 
-        switch windowPosition {
-        case .dontChange:
-            return CGPoint(x: 0, y: 0)
-        case .center:
-            let x = screenFrame.origin.x + (screenFrame.width - windowWidth) / 2
-            let y = menuBarHeight + (screenFrame.height - windowHeight) / 2
-            return CGPoint(x: x, y: y)
-        case .topLeft:
-            return CGPoint(x: screenFrame.origin.x + 20, y: menuBarHeight + 20)
-        case .topRight:
-            return CGPoint(x: screenFrame.origin.x + screenFrame.width - windowWidth - 20, y: menuBarHeight + 20)
-        case .bottomLeft:
-            return CGPoint(x: screenFrame.origin.x + 20, y: screenFrame.origin.y + screenFrame.height - windowHeight + menuBarHeight - 20)
-        case .bottomRight:
-            return CGPoint(x: screenFrame.origin.x + screenFrame.width - windowWidth - 20, y: screenFrame.origin.y + screenFrame.height - windowHeight + menuBarHeight - 20)
-        case .custom:
-            return CGPoint(x: customX, y: customY)
+        if cascadeWindows {
+            let target = WindowLayout.display(for: CGRect(origin: origin, size: actualSize), in: displays) ?? display
+            origin = WindowLayout.cascaded(
+                from: origin, position: windowPosition, windowSize: actualSize, display: target, occupied: occupied
+            )
+        }
+        setOrigin(origin, of: window)
+    }
+
+    private func setSize(_ size: CGSize, of window: AXUIElement) {
+        var size = size
+        guard let value = AXValueCreate(.cgSize, &size) else { return }
+        AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, value)
+    }
+
+    private func setOrigin(_ origin: CGPoint, of window: AXUIElement) {
+        var origin = origin
+        guard let value = AXValueCreate(.cgPoint, &origin) else { return }
+        AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value)
+    }
+
+    /// The part of every display that isn't covered by the menu bar or the Dock.
+    private func usableDisplayAreas() -> [CGRect] {
+        guard let primary = NSScreen.screens.first else { return [] }
+        return NSScreen.screens.map {
+            WindowLayout.accessibilityRect(fromCocoa: $0.visibleFrame, primaryDisplayHeight: primary.frame.height)
         }
     }
 
     // MARK: - Launch at Login
 
     private func updateLaunchAtLogin() {
-        if #available(macOS 13.0, *) {
-            do {
-                if launchAtLogin {
-                    try SMAppService.mainApp.register()
-                } else {
-                    try SMAppService.mainApp.unregister()
-                }
-            } catch {
-                print("Failed to update login item: \(error)")
+        notice = nil
+        do {
+            if launchAtLogin {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
             }
+        } catch {
+            notice = "Launch at login couldn't be changed: \(error.localizedDescription)"
         }
+
+        if launchAtLogin && SMAppService.mainApp.status == .requiresApproval {
+            notice = "Allow SteadyFinder under Login Items in System Settings."
+            SMAppService.openSystemSettingsLoginItems()
+        }
+        refreshLaunchAtLogin()
+    }
+
+    /// The login item can also be changed in System Settings, so macOS has the answer.
+    func refreshLaunchAtLogin() {
+        let isLoginItem = SMAppService.mainApp.status == .enabled
+        guard launchAtLogin != isLoginItem else { return }
+        isReadingLoginItem = true
+        launchAtLogin = isLoginItem
+        isReadingLoginItem = false
     }
 
     // MARK: - Global Shortcut (Cmd+Ctrl+F)
 
     private func registerGlobalShortcut() {
+        guard eventHotKeyRef == nil else { return }
+
         let hotKeyID = EventHotKeyID(signature: OSType(0x5346_4458), id: 1) // "SFDX"
 
         var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
 
-        InstallEventHandler(GetApplicationEventTarget(), { (_, event, _) -> OSStatus in
-            FinderWindowManager.shared.applyToAllFinderWindows()
-            return noErr
-        }, 1, &eventType, nil, nil)
+        // The handler stays when the shortcut is turned off. A second one would run the
+        // action twice for each press.
+        if hotKeyHandler == nil {
+            InstallEventHandler(GetApplicationEventTarget(), { (_, _, _) -> OSStatus in
+                FinderWindowManager.shared.applyToAllFinderWindows()
+                return noErr
+            }, 1, &eventType, nil, &hotKeyHandler)
+        }
 
         // Cmd+Ctrl+F
         let modifiers: UInt32 = UInt32(cmdKey | controlKey)
@@ -361,7 +479,7 @@ class FinderWindowManager: ObservableObject {
 
         // Relaunch after a short delay
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            try? workspace.launchApplication(at: finderURL, options: [], configuration: [:])
+            workspace.openApplication(at: finderURL, configuration: NSWorkspace.OpenConfiguration())
         }
     }
 
@@ -372,47 +490,26 @@ class FinderWindowManager: ObservableObject {
             activate
         end tell
         """
-        if let appleScript = NSAppleScript(source: script) {
-            var error: NSDictionary?
-            appleScript.executeAndReturnError(&error)
-        }
+        var error: NSDictionary?
+        NSAppleScript(source: script)?.executeAndReturnError(&error)
+        notice = error == nil ? nil : "Allow SteadyFinder to control Finder under Automation in System Settings."
     }
 
     func captureCurrentWindowSettings() {
-        guard let finderApp = finderApp else { return }
+        let window = finderWindows().first { traits(of: $0).isFileWindow && !isMinimized($0) && !isFullScreen($0) }
+        guard let window, let size = size(of: window), let origin = origin(of: window) else {
+            notice = "Open a Finder window first, then try again."
+            return
+        }
 
-        var windowsRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(finderApp, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-              let windows = windowsRef as? [AXUIElement],
-              let frontWindow = windows.first else { return }
-
-        // Get current size
-        var sizeRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(frontWindow, kAXSizeAttribute as CFString, &sizeRef) == .success {
-            var size = CGSize.zero
-            AXValueGetValue(sizeRef as! AXValue, .cgSize, &size)
+        // Both are read before anything is set, because each setting moves the windows.
+        notice = nil
+        changeSettings {
             windowWidth = size.width
             windowHeight = size.height
-        }
-
-        // Get current position
-        var positionRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(frontWindow, kAXPositionAttribute as CFString, &positionRef) == .success {
-            var position = CGPoint.zero
-            AXValueGetValue(positionRef as! AXValue, .cgPoint, &position)
-            customX = position.x
-            customY = position.y
+            customX = origin.x
+            customY = origin.y
             windowPosition = .custom
-        }
-    }
-
-    @objc private func finderLaunched(_ notification: Notification) {
-        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              app.bundleIdentifier == "com.apple.finder" else { return }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            self?.stopMonitoring()
-            self?.startMonitoring()
         }
     }
 }
